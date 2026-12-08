@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+AUDIT_USER="ai-audit"
+AUDIT_HOME="/home/${AUDIT_USER}"
+
+# 1. Remove the user account (if it exists)
+if id "$AUDIT_USER" &>/dev/null; then
+  if command -v pw &>/dev/null; then
+    # FreeBSD (-r removes home directory if owned by user, though ours is owned by root)
+    pw userdel -n "$AUDIT_USER"
+  else
+    # Linux
+    userdel "$AUDIT_USER"
+  fi
+  echo "Removed user: ${AUDIT_USER}"
+else
+  echo "User ${AUDIT_USER} does not exist (skipping)."
+fi
+
+# 2. Remove the home directory (since it is owned by root, userdel/pw userdel won't delete it)
+if [ -d "$AUDIT_HOME" ] && [ "$AUDIT_HOME" = "/home/ai-audit" ]; then
+  rm -rf "$AUDIT_HOME"
+  echo "Removed directory: ${AUDIT_HOME}"
+else
+  echo "Directory ${AUDIT_HOME} does not exist (skipping)."
+fi
+
+echo "Cleanup complete."

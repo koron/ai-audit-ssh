@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+AUDIT_USER="ai-audit"
+AUDIT_HOME="/home/${AUDIT_USER}"
+AUTH_KEYS="${AUDIT_HOME}/.ssh/authorized_keys"
+KEY_PREFIX='command="ai-shell.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding'
+
+if [ $# -ne 1 ]; then
+  echo "Usage: $0 <public-key-string-or-file>" >&2
+  exit 1
+fi
+
+INPUT="$1"
+if [ -f "$INPUT" ]; then
+  PUB_KEY=$(cat "$INPUT")
+else
+  PUB_KEY="$INPUT"
+fi
+
+# 1. Trim leading/trailing whitespace and check for single line
+PUB_KEY=$(echo "$PUB_KEY" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+if [ -z "$PUB_KEY" ] || [ "$(echo "$PUB_KEY" | wc -l)" -ne 1 ]; then
+  echo "Error: Please provide a single valid SSH public key." >&2
+  exit 1
+fi
+
+# 2. Validate public key format using ssh-keygen
+if ! echo "$PUB_KEY" | ssh-keygen -l -f - &>/dev/null; then
+  echo "Error: Invalid SSH public key format." >&2
+  exit 1
+fi
+
+# 3. Check if the target authorized_keys exists
+if [ ! -f "$AUTH_KEYS" ]; then
+  echo "Error: ${AUTH_KEYS} not found. Please run setup-ai-audit first." >&2
+  exit 1
+fi
+
+# 4. Prevent duplicate registration (extract key type + base64 body)
+KEY_BODY=$(echo "$PUB_KEY" | awk '{print $1 " " $2}')
+if grep -qF "$KEY_BODY" "$AUTH_KEYS"; then
+  echo "Notice: This public key is already registered in ${AUTH_KEYS}."
+  exit 0
+fi
+
+# 5. Append with security prefix and enforce permissions
+echo "${KEY_PREFIX} ${PUB_KEY}" >> "$AUTH_KEYS"
+ROOT_CHOWN_SPEC="root:$(id -gn root)"
+chown "${ROOT_CHOWN_SPEC}" "$AUTH_KEYS"
+chmod 644 "$AUTH_KEYS"
+
+echo "Success: Public key added to ${AUTH_KEYS} with restricted options."

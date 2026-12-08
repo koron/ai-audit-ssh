@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+AUDIT_USER="ai-audit"
+AUDIT_HOME="/home/${AUDIT_USER}"
+ALLOWED_BIN="${AUDIT_HOME}/bin"
+
+# 1. Resolve the path to rbash; if not found, locate bash and symlink it as rbash
+if RBASH_PATH=$(command -v rbash 2>/dev/null); then
+    # rbash exists; use it as-is
+    :
+else
+    BASH_PATH=$(command -v bash 2>/dev/null) || {
+        echo "Error: bash not found; cannot create rbash symlink." >&2
+        exit 1
+    }
+    ln -sf "$BASH_PATH" "/usr/local/bin/rbash"
+    RBASH_PATH="/usr/local/bin/rbash"
+fi
+# Register rbash in /etc/shells (required for SSH login permission)
+grep -qxF "$RBASH_PATH" /etc/shells || echo "$RBASH_PATH" >> /etc/shells
+
+# 2. Create the dedicated user (with rbash set as the login shell)
+if ! id "$AUDIT_USER" &>/dev/null; then
+  if command -v pw &>/dev/null; then
+    pw useradd -n "$AUDIT_USER" -d "$AUDIT_HOME" -s "$RBASH_PATH" -w no
+  else
+    useradd -M -d "$AUDIT_HOME" -s "$RBASH_PATH" "$AUDIT_USER"
+  fi
+fi
+mkdir -p "$AUDIT_HOME"
+
+# 3. Create the directory for allowed commands (owned by root so the AI cannot rewrite it)
+ROOT_CHOWN_SPEC="root:$(id -gn root)"
+mkdir -p "$ALLOWED_BIN"
+chown "${ROOT_CHOWN_SPEC}" "$ALLOWED_BIN"
+chmod 755 "$ALLOWED_BIN"
+
+# 4. Batch-create symbolic links for safe single-purpose commands
+SAFE_CMDS=(
+    ls stat file tree du df
+    cat head tail wc grep zcat zgrep
+    cut sort uniq tr diff
+    ps free uptime lsof vmstat
+    ss netstat ip dig nslookup
+    uname id whoami last dmesg
+    journalctl
+)
+
+for cmd in "${SAFE_CMDS[@]}"; do
+    if cmd_path=$(command -v "$cmd" 2>/dev/null); then
+        ln -sf "$cmd_path" "${ALLOWED_BIN}/${cmd}"
+    fi
+done
+
+BASH_BIN=$(command -v bash)
+
+# 5. Place safe wrapper scripts for rbash / find / awk / sed / top
+# --- rbash wrapper ---
+cat << EOF > "${ALLOWED_BIN}/ai-shell.sh"
+#!/bin/sh
+
+export PATH="${ALLOWED_BIN}"
+export SYSTEMD_PAGER=""
+export PAGER="cat"
+
+if [ -n "\$SSH_ORIGINAL_COMMAND" ]; then
+    exec "${RBASH_PATH}" -c "\$SSH_ORIGINAL_COMMAND"
+else
+    exec "${RBASH_PATH}" -l
+fi
+EOF
+chmod 755 "${ALLOWED_BIN}/ai-shell.sh"
+
+# --- find wrapper ---
+FIND_BIN=$(command -v find)
+cat << EOF > "${ALLOWED_BIN}/find"
+#!${BASH_BIN}
+for arg in "\$@"; do
+  case "\$arg" in
+    -ex*|-ok*|-del*|-fprint*|-fls*|--ex*|--ok*|--del*|--fprint*|--fls*)
+      echo "Error: Option '\$arg' is not allowed." >&2
+      exit 1
+      ;;
+  esac
+done
+exec "${FIND_BIN}" "\$@"
+EOF
+chmod 755 "${ALLOWED_BIN}/find"
+
+# --- awk wrapper (forces --sandbox) ---
+if command -v gawk &>/dev/null; then
+  GAWK_BIN=$(command -v gawk)
+  cat << EOF > "${ALLOWED_BIN}/awk"
+#!${BASH_BIN}
+exec "${GAWK_BIN}" --sandbox "\$@"
+EOF
+  chmod 755 "${ALLOWED_BIN}/awk"
+  ln -sf "${ALLOWED_BIN}/awk" "${ALLOWED_BIN}/gawk"
+fi
+
+# --- sed wrapper (blocks -i and GNU extension commands) ---
+SED_BIN=$(command -v sed)
+SED_EXTRA_ARGS=""
+if "$SED_BIN" --version &>/dev/null; then
+    SED_EXTRA_ARGS="--posix"
+fi
+cat << EOF > "${ALLOWED_BIN}/sed"
+#!${BASH_BIN}
+for arg in "\$@"; do
+  case "\$arg" in
+    -i*|--in-place*)
+      echo "Error: In-place edit is not allowed." >&2
+      exit 1
+      ;;
+  esac
+done
+exec "${SED_BIN}" ${SED_EXTRA_ARGS} "\$@"
+EOF
+chmod 755 "${ALLOWED_BIN}/sed"
+
+# --- top wrapper (forces non-interactive single snapshot) ---
+if TOP_BIN=$(command -v top 2>/dev/null); then
+  if [ "$(uname -s)" = "FreeBSD" ]; then
+      # FreeBSD: -b (batch mode), -d 1 (1 display/iteration then exit)
+    cat << EOF > "${ALLOWED_BIN}/top"
+#!${BASH_BIN}
+exec "${TOP_BIN}" -b -d 1 "\$@"
+EOF
+  else
+    # Linux (procps-ng): -b (batch mode), -n 1 (1 iteration then exit)
+    cat << EOF > "${ALLOWED_BIN}/top"
+#!${BASH_BIN}
+exec "${TOP_BIN}" -b -n 1 "\$@"
+EOF
+  fi
+  chmod 755 "${ALLOWED_BIN}/top"
+fi
+
+# --- systemctl wrapper (allow read-only subcommands only) ---
+if SYSTEMCTL_BIN=$(command -v systemctl 2>/dev/null); then
+  cat << EOF > "${ALLOWED_BIN}/systemctl"
+#!${BASH_BIN}
+
+# Extract the first non-option argument as the subcommand
+subcmd=""
+for arg in "\$@"; do
+  case "\$arg" in
+    -H|--host|-M|--machine)
+      echo "Error: Remote/container connection option '\$arg' is not allowed." >&2
+      exit 1
+      ;;
+    -*)
+      # Skip flags like --no-pager, --type=service, -a, etc.
+      ;;
+    *)
+      subcmd="\$arg"
+      break
+      ;;
+  esac
+done
+
+case "\$subcmd" in
+  status|show|cat|list-units|list-unit-files|list-sockets|list-timers|list-dependencies|is-active|is-enabled|is-failed|get-default)
+    exec "${SYSTEMCTL_BIN}" --no-pager "\$@"
+    ;;
+  "")
+    # Default action of systemctl with no subcommand is list-units
+    exec "${SYSTEMCTL_BIN}" --no-pager list-units "\$@"
+    ;;
+  *)
+    echo "Error: Subcommand '\$subcmd' is not allowed (read-only audit mode)." >&2
+    exit 1
+    ;;
+esac
+EOF
+  chmod 755 "${ALLOWED_BIN}/systemctl"
+fi
+
+# 6. Lock down the user's environment variables (restrict PATH & disable pager)
+cat << EOF > "${AUDIT_HOME}/.bash_profile"
+export PATH="${ALLOWED_BIN}"
+export SYSTEMD_PAGER=""
+export PAGER="cat"
+readonly PATH SYSTEMD_PAGER PAGER
+EOF
+
+# Make the config file itself owned by root to prevent rewriting by the AI
+chown "${ROOT_CHOWN_SPEC}" "${AUDIT_HOME}/.bash_profile"
+chmod 644 "${AUDIT_HOME}/.bash_profile"
+ln -sf "${AUDIT_HOME}/.bash_profile" "${AUDIT_HOME}/.bashrc"
+
+# 7. Prepare the SSH public key directory
+mkdir -p "${AUDIT_HOME}/.ssh"
+touch "${AUDIT_HOME}/.ssh/authorized_keys"
+chmod 755 "${AUDIT_HOME}/.ssh"
+chmod 644 "${AUDIT_HOME}/.ssh/authorized_keys"
+
+# 8. Others
+touch "${AUDIT_HOME}/.hushlogin"
+chmod 644 "${AUDIT_HOME}/.hushlogin"
+
+cat << EOF
+Setup complete: Please register the public key in ${AUDIT_HOME}/.ssh/authorized_keys.
+Be sure to prepend the following options to each public key line:
+  command="ai-shell.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding <your-public-key>
+EOF
