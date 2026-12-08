@@ -57,7 +57,7 @@ approach:
       `list-unit-files`, `list-sockets`, `list-timers`, `list-dependencies`,
       `is-active`, `is-enabled`, `is-failed`, `get-default`, or default
       `list-units`) with `--no-pager`.
-          
+
 4.  **Environment & key preparation:** Writes `readonly` exports to
     `/home/ai-audit/.bash_profile` (`root`-owned, `0644`), symlinks `.bashrc`
     to `.bash_profile`, prepares `/home/ai-audit/.ssh/authorized_keys`, and
@@ -113,10 +113,19 @@ Run as `root` on the target server (tested on FreeBSD; designed for FreeBSD and 
     Restricted shells have historical edge cases depending on available
     binaries and environment details. Do not treat this as a substitute for
     strong isolation on multi-tenant or untrusted workloads.
-*   **Readable files remain readable:** Any file or log readable by the
+*   **Readable files and permission exposure:** Any file or log readable by the
     `ai-audit` user on the OS can still be inspected via allowed commands (such
-    as `cat`, `grep`, `journalctl`). Ensure sensitive secrets and files have
-    appropriate permissions.
+    as `cat`, `grep`, `journalctl`). While discovering unintentionally world-
+    or group-readable secrets/configs can itself be part of a security audit,
+    make sure sensitive files have appropriate permissions when that is
+    undesirable.
+*   **Outbound data flow & local LLMs:** On the SSH server side, `rbash`, the
+    restricted `PATH` allowlist, and SSH forwarding restrictions
+    (`no-port-forwarding`, `no-X11-forwarding`, `no-agent-forwarding`) prevent
+    direct outbound exfiltration from the session. However, data read by the
+    agent can still leave via the AI agent or model provider on the client side
+    —for sensitive environments, pair this setup with a **local LLM** and block
+    outbound network access on both the SSH session and the agent host.
 *   **Audit logging:** Consider enabling `sshd` logging (`LogLevel VERBOSE`) if
     you want a record of commands invoked through `SSH_ORIGINAL_COMMAND`.
 
