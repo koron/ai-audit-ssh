@@ -46,6 +46,7 @@ SAFE_CMDS=(
     ss netstat ip dig nslookup
     uname id whoami last dmesg
     journalctl
+    rpcinfo sockstat fstat rcorder
 )
 
 for cmd in "${SAFE_CMDS[@]}"; do
