@@ -47,6 +47,7 @@ SAFE_CMDS=(
     uname id whoami last dmesg
     journalctl
     rpcinfo sockstat fstat rcorder
+    strings col
 )
 
 for cmd in "${SAFE_CMDS[@]}"; do
