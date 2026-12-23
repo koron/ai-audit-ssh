@@ -58,7 +58,9 @@ done
 
 BASH_BIN=$(command -v bash)
 
-# 5. Place safe wrapper scripts for rbash / find / awk / sed / top
+# 5. Place safe wrapper scripts for rbash / find / awk / sed / top /
+#     systemctl / sysctl / sudo
+
 # --- rbash wrapper ---
 cat << EOF > "${ALLOWED_BIN}/ai-shell.sh"
 #!/bin/sh
@@ -215,6 +217,28 @@ fi
 exec "${SYSCTL_BIN}" "\${sysctl_args[@]}"
 EOF
   chmod 755 "${ALLOWED_BIN}/sysctl"
+fi
+
+# --- sudo wrapper (pass-through + lendo hint on failure) ---
+if SUDO_BIN=$(command -v sudo 2>/dev/null); then
+  cat << EOF > "${ALLOWED_BIN}/sudo"
+#! ${BASH_BIN}
+set -o pipefail
+
+"${SUDO_BIN}" "\$@"
+rc=\$?
+
+if [ "\$rc" -ne 0 ]; then
+  cat >&2 << 'INNER_EOF'
+[lendo hint] Command failed or sudo permission may be missing.
+If temporary sudo access is needed, ask the operator to run:
+  sudo lendo ${AUDIT_USER} <fullpath-command> [-runas <user>] [-limit <count>] [-timeout <duration>]
+INNER_EOF
+fi
+
+exit "\$rc"
+EOF
+  chmod 755 "${ALLOWED_BIN}/sudo"
 fi
 
 # 6. Lock down the user's environment variables (restrict PATH & disable pager)
