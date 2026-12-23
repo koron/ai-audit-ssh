@@ -232,7 +232,7 @@ if [ "\$rc" -ne 0 ]; then
   cat >&2 << 'INNER_EOF'
 [lendo hint] Command failed or sudo permission may be missing.
 If temporary sudo access is needed, ask the operator to run:
-  sudo lendo ${AUDIT_USER} <fullpath-command> [-runas <user>] [-limit <count>] [-timeout <duration>]
+  sudo lendo ${AUDIT_USER} [-runas <user>] [-limit <count>] [-timeout <duration>] <fullpath-command>
 INNER_EOF
 fi
 
